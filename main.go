@@ -1,10 +1,13 @@
 package main
 
 import (
+	"bufio"
+	"errors"
+	"fmt"
 	"log"
-	"net"
 	"os"
 	"os/signal"
+	"runtime"
 	"syscall"
 	"time"
 
@@ -17,25 +20,33 @@ import (
 
 const infoHash = "f59269930d5d91dc4d65782d71399082cc355ce4"
 
-var dhtNodes = [...]string{
-	"router.bittorrent.com:6881",
-	"dht.transmissionbt.com:6881",
-	"router.utorrent.com:6881",
-	"dht.libtorrent.org:25401",
-	"dht.aelitis.com:6881"}
-
 func main() {
 	log.SetOutput(os.Stdout)
 
+	code := run()
+
+	waitForEnter()
+	os.Exit(code)
+}
+
+func run() int {
 	log.Println("Select a directory")
 
 	dir, err := dialog.Directory().Title("Select a directory").Browse()
 
-	if err != nil {
-		log.Fatalf("Failed to pick directory: %v", err)
+	if errors.Is(err, dialog.ErrCancelled) {
+		log.Println("No directory selected.")
+
+		return 0
 	}
 
-	log.Printf("Selected directory: %s\n", dir)
+	if err != nil {
+		log.Printf("Failed to pick directory: %v", err)
+
+		return 1
+	}
+
+	log.Printf("Selected directory: %s", dir)
 
 	log.Println("Creating torrent client...")
 
@@ -45,87 +56,70 @@ func main() {
 	client, err := torrent.NewClient(clientConfig)
 
 	if err != nil {
-		log.Fatalf("Failed to create torrent client: %v", err)
+		log.Printf("Failed to create torrent client: %v", err)
+
+		return 1
 	}
 
 	defer client.Close()
 
-	log.Println("Resolving DHT nodes...")
+	quit := make(chan os.Signal, 1)
+	signal.Notify(quit, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(quit)
 
-	var dhtIps []string
-
-	for _, node := range dhtNodes {
-		host, port, err := net.SplitHostPort(node)
-
-		if err != nil {
-			log.Printf("Failed to split host:port: %v, skipping", err)
-
-			continue
-		}
-
-		ips, err := net.LookupIP(host)
-
-		if err != nil {
-			log.Printf("Failed to lookup host %s: %v", host, err)
-
-			continue
-		}
-
-		for _, ip := range ips {
-			// library can't handle ipv6 - skip
-			if ip.To4() == nil {
-				continue
-			}
-
-			log.Printf("  Got IP %s, port %s\n", ip.String(), port)
-			dhtIps = append(dhtIps, ip.String()+":"+port)
-		}
-	}
-
-	client.AddDhtNodes(dhtIps)
+	log.Println("Ctrl-C to cancel")
 
 	log.Println("Initializing torrent...")
 
-	ih := metainfo.NewHashFromHex(infoHash)
-
-	t, _ := client.AddTorrentInfoHash(ih)
+	t, _ := client.AddTorrentInfoHash(metainfo.NewHashFromHex(infoHash))
 
 	log.Println("Getting info...")
-	<-t.GotInfo()
-	log.Printf("Downloading %s...\n", t.Name())
+
+	select {
+	case <-t.GotInfo():
+	case <-quit:
+		log.Println("Download interrupted.")
+
+		return 1
+	}
+
+	log.Printf("Downloading %s...", t.Name())
+
+	t.DownloadAll()
 
 	progressBar := pb.Full.Start64(t.Info().TotalLength())
 	progressBar.Set(pb.Bytes, true)
 	progressBar.SetRefreshRate(time.Second)
 
-	quit := make(chan os.Signal, 1)
-	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
+	ticker := time.NewTicker(250 * time.Millisecond)
+	defer ticker.Stop()
 
-	interrupted := false
+	for {
+		select {
+		case <-ticker.C:
+			progressBar.SetCurrent(t.BytesCompleted())
+		case <-t.Complete().On():
+			progressBar.SetCurrent(t.BytesCompleted())
+			progressBar.Finish()
+			log.Println("Download completed.")
 
-	log.Println("Ctrl-C to cancel")
+			return 0
+		case <-quit:
+			progressBar.Finish()
+			log.Println("Download interrupted.")
 
-	go func() {
-		for {
-			select {
-			case <-quit:
-				interrupted = true
-				client.Close()
-			default:
-				progressBar.SetCurrent(t.BytesCompleted())
-				time.Sleep(250 * time.Millisecond)
-			}
+			return 1
 		}
-	}()
-
-	t.DownloadAll()
-	client.WaitAll()
-
-	progressBar.Finish()
-
-	if interrupted {
-		log.Println("Download interrupted.")
-	} else {
-		log.Println("Download completed.")
 	}
+}
+
+// When started by double-clicking, Windows closes the console window as soon as the program exits.
+// Keep it open so the user can read the final message.
+func waitForEnter() {
+	if runtime.GOOS != "windows" {
+		return
+	}
+
+	fmt.Print("Press Enter to exit...")
+	_, _ = bufio.NewReader(os.Stdin).ReadString('\n')
 }
